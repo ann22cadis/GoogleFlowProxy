@@ -1,0 +1,167 @@
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg: #ffffff;
+  --soft: #f4f3ef;
+  --hover: rgba(0, 0, 0, 0.05);
+  --border: rgba(0, 0, 0, 0.1);
+  --border-strong: rgba(0, 0, 0, 0.2);
+  --text: #1f1e1c;
+  --muted: #6b6a66;
+  --accent: #185fa5;
+  --accent-bg: #e6f1fb;
+  --green: #3b6d11;
+  --green-dot: #639922;
+  --red: #a32d2d;
+  --red-dot: #e24b4a;
+  --red-bg: #fcebeb;
+  --amber: #854f0b;
+  --amber-dot: #ef9f27;
+  --gray-dot: #b4b2a9;
+  --font: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --mono: 'Cascadia Code', 'Fira Code', Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1f1f1f;
+    --soft: #2a2a28;
+    --hover: rgba(255, 255, 255, 0.06);
+    --border: rgba(255, 255, 255, 0.1);
+    --border-strong: rgba(255, 255, 255, 0.22);
+    --text: #eceae4;
+    --muted: #a3a19a;
+    --accent: #85b7eb;
+    --accent-bg: #0c447c;
+    --green: #97c459;
+    --red: #f09595;
+    --red-bg: #3a1a1a;
+    --amber: #fac775;
+  }
+}
+
+html, body {
+  width: 360px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* Попап Chrome не выше 600px. Чтобы он не прыгал и не обрастал
+   вторым ползунком, прокручивается только список запросов. */
+body {
+  display: flex;
+  flex-direction: column;
+  max-height: 600px;
+  overflow: hidden;
+}
+body > * { flex-shrink: 0; }
+
+/* Только -webkit-: если задать scrollbar-width/color, Chrome игнорирует
+   эти стили и рисует стандартную полосу со стрелками */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
+::-webkit-scrollbar-button { display: none; height: 0; }
+
+button {
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+button:hover { background: var(--hover); }
+button:active { transform: scale(0.98); }
+
+.row-sep { border-bottom: 1px solid var(--border); }
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+}
+.logo {
+  width: 28px; height: 28px;
+  border-radius: 8px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  display: flex; align-items: center; justify-content: center;
+  flex-shrink: 0;
+}
+.title { flex: 1; min-width: 0; }
+.title b { display: block; font-weight: 500; font-size: 14px; }
+#summary { font-size: 11px; color: var(--muted); }
+.icon-btn { padding: 5px 7px; line-height: 0; }
+
+.status { padding: 8px 14px; display: grid; gap: 4px; }
+.st { display: flex; align-items: center; gap: 8px; min-height: 26px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--gray-dot); }
+.dot.ok { background: var(--green-dot); }
+.dot.warn { background: var(--amber-dot); }
+.dot.bad { background: var(--red-dot); }
+.st-name { flex: 1; }
+.st-value { color: var(--muted); font-size: 12px; text-align: right; }
+.st-value.mono { font-family: var(--mono); }
+.st button { padding: 2px 10px; }
+
+.metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 12px 14px; }
+.metric { background: var(--soft); border-radius: 8px; padding: 8px 10px; }
+.metric span { display: block; font-size: 11px; color: var(--muted); }
+.metric b { font-size: 18px; font-weight: 500; }
+.metric .green { color: var(--green); }
+.metric .red { color: var(--red); }
+
+.list-title { padding: 0 14px 4px; font-size: 11px; color: var(--muted); }
+#log-list { flex: 1 1 auto; flex-shrink: 1; min-height: 120px; overflow-y: auto; }
+.empty { padding: 16px 14px; color: var(--muted); font-size: 12px; text-align: center; border-top: 1px solid var(--border); }
+
+.entry { border-top: 1px solid var(--border); }
+.entry-row { display: flex; align-items: center; gap: 10px; padding: 8px 14px; cursor: pointer; user-select: none; }
+.entry-row:hover { background: var(--hover); }
+.ico { width: 16px; text-align: center; flex-shrink: 0; font-size: 14px; }
+.ico.ok { color: var(--green); }
+.ico.bad { color: var(--red); }
+.ico.proc { color: var(--amber); animation: spin 1.2s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.entry-main { flex: 1; min-width: 0; }
+.entry-head { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.model { color: var(--amber); }
+.entry-sub { font-size: 11px; color: var(--muted); }
+.entry-sub.err { color: var(--red); }
+.entry-time { font-size: 11px; color: var(--muted); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+
+.details { display: none; padding: 0 14px 10px 40px; }
+.entry.open .details { display: block; }
+.d-label { font-size: 11px; color: var(--muted); margin-top: 6px; }
+.d-value {
+  font-family: var(--mono);
+  font-size: 11px;
+  background: var(--soft);
+  border-radius: 6px;
+  padding: 3px 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.d-value.err { color: var(--red); white-space: normal; word-break: break-word; }
+.d-copy { margin-top: 8px; font-size: 11px; padding: 3px 10px; }
+
+.actions { display: flex; gap: 8px; padding: 12px 14px; border-top: 1px solid var(--border); }
+.actions button { flex: 1; padding: 7px 10px; }
+
+footer { padding: 8px 14px; border-top: 1px solid var(--border); font-size: 11px; color: var(--muted); text-align: center; }
+footer a { color: inherit; }
+
+/* ─── Боковая панель: та же разметка (side_panel.html), но во всю высоту ── */
+.panel, .panel body { width: auto; }
+.panel body { height: 100vh; max-height: none; }
+.panel #btn-panel { display: none; }
+.panel #log-list { min-height: 0; }
+body:not(.panel-body) .panel-only { display: none !important; }

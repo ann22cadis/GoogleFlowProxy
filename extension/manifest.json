@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Flow",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "Local agent bridge for Google Flow API — captures tokens, solves reCAPTCHA, proxies API calls",
   "permissions": [
     "storage",
@@ -17,6 +17,8 @@
   ],
   "host_permissions": [
     "https://flow.google.com/*",
+    "https://lh3.googleusercontent.com/*",
+    "https://lh3.google.com/*",
     "http://127.0.0.1:8001/*",
     "http://localhost:8001/*"
   ],

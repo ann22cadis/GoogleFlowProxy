@@ -1,8 +1,11 @@
 active_project.json
 proxy_key.txt
+settings.json
 old_*.py
 *.zip
 __pycache__/
 *.pyc
 extension/_metadata/
 .claude/
+*.tmp
+*.broken

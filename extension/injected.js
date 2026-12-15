@@ -149,7 +149,13 @@
       if (nonce) s.nonce = nonce;
       s.async = true;
       s.onload = () => resolve(true);
-      s.onerror = () => resolve(false);
+      s.onerror = () => {
+        // Не запоминаем неудачу: иначе после одного сбоя сети этот фрейм до
+        // перезагрузки страницы больше не пробовал бы подгрузить reCAPTCHA
+        _recaptchaLoading = null;
+        s.remove();
+        resolve(false);
+      };
       (document.head || document.documentElement).appendChild(s);
       console.log('[Flow] Подгружаем reCAPTCHA на страницу сами');
     });

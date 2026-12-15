@@ -28,9 +28,15 @@ const BATCHEXECUTE_BASE = 'https://flow.google.com/_/AiSandboxAngularFrontend/da
 const CAPTCHA_TIMEOUT_MS = 35000;
 const TAB_WAKE_TIMEOUT_MS = 25000;
 const TOKEN_REFRESH_WAIT_MS = 25000;
-// По замерам генерация идёт 6–8 с, апскейл ~10 с. Запас большой, но вместе с
-// капчей (до 3 фреймов по 35 с) должен уложиться в ожидание main.py (180 с).
+// По замерам генерация идёт 6–8 с, апскейл ~10 с. Запас большой; сверху всё
+// равно ограничивает общий срок задачи (JOB_DEADLINE_MS).
 const FETCH_TIMEOUT_MS = 60000;
+// Общий срок одной задачи batchexecute. main.py ждёт ответа 180 с с момента
+// постановки в очередь — берём с запасом, чтобы ответ успел дойти до прокси.
+const JOB_DEADLINE_MS = 150000;
+// Если до срока осталось меньше — запрос в Google не отправляем вовсе:
+// иначе картинка может сгенерироваться (и списаться), а прокси уже не дождётся.
+const MIN_FETCH_BUDGET_MS = 20000;
 
 // bl/f.sid/at — служебные параметры batchexecute, которые страница
 // flow.google.com сама генерирует при загрузке. Ловим их пассивно из
@@ -169,6 +175,13 @@ async function startPolling() {
 
       for (const job of jobs) {
         ackJob(job.id);
+        // Сервер выдаёт задачу повторно, если не дождался подтверждения
+        // (ack мог потеряться). Ту, что уже выполняется, второй раз не берём.
+        // Память живёт только вместе с воркером: если он умер, задача честно
+        // выполнится заново.
+        if (_seenJobs.has(job.id)) continue;
+        _seenJobs.set(job.id, Date.now());
+        _pruneSeenJobs();
         // Намеренно без await: сразу возвращаемся к поллингу, чтобы висящий
         // fetch продолжал держать воркер живым, пока задача выполняется.
         handleJob(job);
@@ -179,34 +192,42 @@ async function startPolling() {
   }
 }
 
-function ackJob(id) {
+const _seenJobs = new Map(); // id задачи -> когда получена
+const SEEN_JOBS_TTL_MS = 10 * 60 * 1000;
+
+function _pruneSeenJobs() {
+  const cutoff = Date.now() - SEEN_JOBS_TTL_MS;
+  for (const [id, ts] of _seenJobs) {
+    if (ts < cutoff) _seenJobs.delete(id);
+  }
+}
+
+async function ackJob(id) {
   // Подтверждаем приём: сервер поймёт, что задача не потерялась,
   // и не выдаст её второй раз (иначе можно дважды сжечь генерацию).
-  fetch(CALLBACK_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...PROXY_HEADERS },
-    body: JSON.stringify({ id, ack: true }),
-  }).catch(() => {});
+  // Сторож сервера ждёт 15 с — успеваем повторить пару раз.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const resp = await fetch(CALLBACK_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...PROXY_HEADERS },
+        body: JSON.stringify({ id, ack: true }),
+      });
+      if (resp.ok) return;
+    } catch {}
+    await sleep(1000 * (attempt + 1));
+  }
 }
 
 async function handleJob(job) {
   try {
     await ensureInit();
+    // main.py шлёт только эти два метода. Прежние solve_captcha (голый токен
+    // reCAPTCHA наружу) и get_status из flowkit убраны — их никто не вызывал.
     if (job.method === 'batch_execute') {
       await handleBatchExecute(job);
-    } else if (job.method === 'solve_captcha') {
-      await handleSolveCaptcha(job);
-    } else if (job.method === 'get_status') {
-      await sendToAgent({
-        id: job.id,
-        result: {
-          state,
-          flowKeyPresent: Object.keys(frameConfigs).length > 0,
-          manualDisconnect,
-          tokenAge: batchConfigCapturedAt ? Date.now() - batchConfigCapturedAt : null,
-          metrics,
-        },
-      });
+    } else if (job.method === 'fetch_image') {
+      await handleFetchImage(job);
     } else {
       await sendToAgent({ id: job.id, error: `UNKNOWN_METHOD: ${job.method}` });
     }
@@ -250,9 +271,11 @@ chrome.webRequest.onBeforeRequest.addListener(
       const fsid = u.searchParams.get('f.sid');
       const at = details.requestBody?.formData?.['at']?.[0];
       if (!bl || !fsid || !at) return;
+      // Язык интерфейса — тоже как у самой страницы
+      const hl = u.searchParams.get('hl');
 
       const now = Date.now();
-      frameConfigs[frameKey(details)] = { bl, fsid, at, ts: now };
+      frameConfigs[frameKey(details)] = { bl, fsid, at, hl, ts: now };
       batchConfigCapturedAt = now;
       metrics.tokenCapturedAt = now;
       persistFrameConfigs();
@@ -516,7 +539,7 @@ function withTimeout(promise, ms, errName) {
   ]);
 }
 
-async function solveCaptcha(requestId, captchaAction, preferred = null) {
+async function solveCaptcha(requestId, captchaAction, preferred = null, deadline = Infinity) {
   await ensureInit();
 
   let targets = await findCaptchaTargets();
@@ -534,11 +557,21 @@ async function solveCaptcha(requestId, captchaAction, preferred = null) {
   // Пробуем несколько источников: первый мог быть заморожен системой.
   let lastError = 'CAPTCHA_FAILED';
   for (const target of targets.slice(0, 3)) {
+    // Капча сама по себе ничего не тратит, но после неё ещё нужен запрос
+    if (deadline - Date.now() < MIN_FETCH_BUDGET_MS) {
+      lastError = 'JOB_DEADLINE';
+      break;
+    }
     try {
       if (!(await wakeTab(target))) continue;
+      const left = deadline - Date.now() - MIN_FETCH_BUDGET_MS;
+      if (left <= 0) {
+        lastError = 'JOB_DEADLINE';
+        break;
+      }
       const resp = await withTimeout(
         requestCaptchaFromFrame(target, requestId, captchaAction),
-        CAPTCHA_TIMEOUT_MS,
+        Math.min(CAPTCHA_TIMEOUT_MS, left),
         'CAPTCHA_TIMEOUT',
       );
       if (resp?.token) return { ...resp, source: target.kind || 'неизвестно' };
@@ -551,20 +584,69 @@ async function solveCaptcha(requestId, captchaAction, preferred = null) {
   return { error: lastError };
 }
 
-async function handleSolveCaptcha(msg) {
-  const { id, params } = msg;
-  const result = await solveCaptcha(id, params?.captchaAction || 'VIDEO_GENERATION');
+// ─── Скачивание готовой картинки ────────────────────────────
+//
+// С декабря 2026 Flow отдаёт картинки по ссылкам lh3.googleusercontent.com,
+// которые открываются только со входом в аккаунт Google (без cookies — 403).
+// У прокси cookies нет, поэтому картинку скачивает расширение: разрешение на
+// эти адреса у него есть, и cookies аккаунта уходят с запросом сами.
 
-  metrics.requestCount++;
-  if (result?.token) {
-    metrics.successCount++;
-  } else {
-    metrics.failedCount++;
-    metrics.lastError = result?.error || 'NO_TOKEN';
+const IMAGE_HOSTS = ['lh3.googleusercontent.com', 'lh3.google.com'];
+const IMAGE_FETCH_TIMEOUT_MS = 60000;
+
+function bytesToBase64(bytes) {
+  let bin = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
   }
-  chrome.storage.local.set({ metrics });
+  return btoa(bin);
+}
 
-  await sendToAgent({ id, result });
+function sniffImageMime(b) {
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+      b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return 'image/webp';
+  return null;
+}
+
+async function handleFetchImage(msg) {
+  const { id, params } = msg;
+  const url = params?.url || '';
+  let host = '';
+  try { host = new URL(url).hostname; } catch {}
+  // Только адреса картинок Google — прокси не должен уметь качать что угодно
+  if (!IMAGE_HOSTS.includes(host)) {
+    await sendToAgent({ id, error: 'IMAGE_HOST_NOT_ALLOWED' });
+    return;
+  }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), IMAGE_FETCH_TIMEOUT_MS);
+  try {
+    const resp = await fetch(url, { credentials: 'include', cache: 'no-store', signal: ctrl.signal });
+    let mime = (resp.headers.get('content-type') || '').split(';')[0].trim();
+    if (!resp.ok) {
+      await sendToAgent({ id, error: `IMAGE_HTTP_${resp.status}`, status: resp.status, mime });
+      return;
+    }
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    if (!mime.startsWith('image/')) {
+      // Исходник (=d) может прийти как application/octet-stream — узнаём по сигнатуре
+      const sniffed = sniffImageMime(bytes);
+      if (!sniffed) {
+        await sendToAgent({ id, error: `IMAGE_NOT_IMAGE (${mime || 'без типа'})`, status: resp.status, mime });
+        return;
+      }
+      mime = sniffed;
+    }
+    await sendToAgent({ id, status: resp.status, mime, data: bytesToBase64(bytes) });
+  } catch (e) {
+    await sendToAgent({ id, error: e?.name === 'AbortError' ? 'IMAGE_TIMEOUT' : (e?.message || 'IMAGE_FETCH_FAILED') });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ─── Лог запросов ───────────────────────────────────────────
@@ -574,6 +656,8 @@ const _VISIBLE_TYPES = new Set(['GEN_IMG', 'CREATE_PROJECT', 'UPSCALE', 'UPLOAD'
 const _RPC_TYPES = {
   jHPbke: 'CREATE_PROJECT',
   ogiZ0b: 'GEN_IMG',
+  maseQ: 'UPLOAD',
+  SPrCad: 'UPSCALE',
 };
 
 function _classifyRpc(rpcid) {
@@ -594,7 +678,13 @@ function addRequestLog(entry) {
 
 function updateRequestLog(id, updates) {
   const entry = requestLog.find((e) => e.id === id);
-  if (entry) Object.assign(entry, updates);
+  if (entry) {
+    Object.assign(entry, updates);
+    // Время окончания — попап показывает, сколько шёл запрос
+    if ((updates.status === 'success' || updates.status === 'failed') && !entry.finishedAt) {
+      entry.finishedAt = new Date().toISOString();
+    }
+  }
   persistRequestLog();
   broadcastRequestLog();
 }
@@ -653,16 +743,23 @@ async function pickFetchTargets() {
 }
 
 // Один batchexecute-вызов из конкретного фрейма, с его же bl/f.sid/at.
-async function sendFlowFetch(target, rpcid, innerStr, sourcePath) {
+//
+// notSent: true — запрос точно не ушёл в Google, его можно повторить через
+// другой фрейм. Без этого флага (таймаут, обрыв сети, ответ потерялся) запрос
+// мог уже дойти и запустить генерацию — повтор сжёг бы её второй раз.
+async function sendFlowFetch(target, rpcid, innerStr, sourcePath, jobDeadline = Infinity) {
   // Сначала будим: выгруженная вкладка при этом перезагрузится и пришлёт
   // новые bl/f.sid/at, старые к этому моменту уже будут стёрты.
-  if (!(await wakeTab(target))) return { error: 'TAB_ASLEEP' };
+  if (!(await wakeTab(target))) return { error: 'TAB_ASLEEP', notSent: true };
 
   const key = frameKey(target);
-  const deadline = Date.now() + TOKEN_REFRESH_WAIT_MS;
+  const deadline = Math.min(Date.now() + TOKEN_REFRESH_WAIT_MS, jobDeadline - MIN_FETCH_BUDGET_MS);
   while (!frameConfigs[key] && Date.now() < deadline) await sleep(500);
   const cfg = frameConfigs[key];
-  if (!cfg) return { error: 'NO_BATCH_CONFIG' };
+  if (!cfg) return { error: 'NO_BATCH_CONFIG', notSent: true };
+
+  const budget = jobDeadline - Date.now();
+  if (budget < MIN_FETCH_BUDGET_MS) return { error: 'JOB_DEADLINE', notSent: true, final: true };
 
   const freq = JSON.stringify([[[rpcid, innerStr, null, 'generic']]]);
   const qs = new URLSearchParams({
@@ -670,7 +767,10 @@ async function sendFlowFetch(target, rpcid, innerStr, sourcePath) {
     'source-path': sourcePath || '/',
     bl: cfg.bl,
     'f.sid': cfg.fsid,
-    hl: 'ru',
+    // hl — тот же, что в запросах самой страницы (раньше был зашит 'ru', и у
+    // кого Flow на другом языке, запросы расширения отличались от сайта).
+    // Параметры, сохранённые старой версией, hl не содержат — берём язык браузера.
+    hl: cfg.hl || (navigator.language || 'en').split('-')[0],
     _reqid: String(nextReqId()),
     rt: 'c',
   });
@@ -685,20 +785,29 @@ async function sendFlowFetch(target, rpcid, innerStr, sourcePath) {
   try {
     const resp = await withTimeout(
       requestFlowFetchFromFrame(target, requestId, url, body, headers),
-      FETCH_TIMEOUT_MS,
+      Math.min(FETCH_TIMEOUT_MS, budget),
       'FETCH_TIMEOUT',
     );
     if (resp && (resp.text !== undefined || resp.status !== undefined)) return resp;
     return { error: resp?.error || 'NO_RESPONSE' };
   } catch (e) {
-    console.warn(`[Flow] Фрейм ${frameKey(target)} не выполнил fetch — ${e?.message}`);
-    return { error: e?.message || 'FETCH_TIMEOUT' };
+    const msg = e?.message || 'FETCH_TIMEOUT';
+    console.warn(`[Flow] Фрейм ${frameKey(target)} не выполнил fetch — ${msg}`);
+    // Сообщение до фрейма не дошло (даже после переподключения скриптов) —
+    // значит, и fetch не запускался.
+    const notDelivered =
+      msg.includes('Receiving end does not exist') ||
+      msg.includes('Could not establish connection');
+    return notDelivered ? { error: msg, notSent: true } : { error: msg };
   }
 }
 
 async function handleBatchExecute(msg) {
   const { id, params } = msg;
   const { rpcid, argsJson, sourcePath, captchaAction } = params;
+  // Метку присылает main.py (случайная на каждый запуск прокси); «__CAPTCHA__» —
+  // только для старого main.py
+  const captchaPlaceholder = params.captchaPlaceholder || '__CAPTCHA__';
 
   if (!rpcid || argsJson === undefined) {
     await sendToAgent({ id, error: 'MISSING_RPC_PARAMS' });
@@ -706,13 +815,16 @@ async function handleBatchExecute(msg) {
   }
 
   setState('running');
+  const jobDeadline = Date.now() + JOB_DEADLINE_MS;
   const hasCaptcha = !!captchaAction;
   if (hasCaptcha) metrics.requestCount++;
 
   const logId = id;
   const logType = _classifyRpc(rpcid);
   if (_VISIBLE_TYPES.has(logType)) {
-    addRequestLog({ id: logId, type: logType, time: new Date().toISOString(), status: 'processing', error: null, outputUrl: null, url: rpcid, payloadSummary: argsJson.slice(0, 200) });
+    // meta — подписи от main.py для попапа (модель, формат, размер, референсы)
+    const meta = params.meta && typeof params.meta === 'object' ? params.meta : null;
+    addRequestLog({ id: logId, type: logType, time: new Date().toISOString(), status: 'processing', error: null, outputUrl: null, url: rpcid, payloadSummary: argsJson.slice(0, 200), meta });
   }
 
   const fail = async (status, error) => {
@@ -740,7 +852,7 @@ async function handleBatchExecute(msg) {
       // страница Flow просто выдаёт токен, как делает и для самой себя)
       let innerStr = argsJson;
       if (captchaAction) {
-        const captchaResult = await solveCaptcha(id, captchaAction, target);
+        const captchaResult = await solveCaptcha(id, captchaAction, target, jobDeadline);
         captchaSource = captchaResult?.source || null;
         if (!captchaResult?.token) {
           const err = captchaResult?.error || 'CAPTCHA_FAILED';
@@ -748,18 +860,25 @@ async function handleBatchExecute(msg) {
           await fail(403, `CAPTCHA_FAILED: ${err}`);
           return;
         }
-        // main.py расставляет плейсхолдер "__CAPTCHA__" на нужных позициях
-        // позиционного массива — здесь просто текстовая замена.
-        innerStr = innerStr.split('"__CAPTCHA__"').join(JSON.stringify(captchaResult.token));
+        // main.py расставляет метку на нужных позициях позиционного массива —
+        // здесь просто текстовая замена. Метка случайная, поэтому совпасть с
+        // текстом промпта не может.
+        innerStr = innerStr.split(JSON.stringify(captchaPlaceholder)).join(JSON.stringify(captchaResult.token));
       }
 
       // Шаг 3: сам запрос — из контекста страницы flow.google.com (см.
       // FLOW_FETCH в injected.js), иначе не будет cookies сессии
-      result = await sendFlowFetch(target, rpcid, innerStr, sourcePath);
+      result = await sendFlowFetch(target, rpcid, innerStr, sourcePath, jobDeadline);
 
       if (result.error) {
-        targets = targets.slice(1);
-        continue;
+        // Через другой фрейм повторяем, только если запрос точно не ушёл.
+        // Таймаут или обрыв — Google мог уже начать генерацию, повтор
+        // сделал бы вторую картинку и второе списание.
+        if (result.notSent && !result.final) {
+          targets = targets.slice(1);
+          continue;
+        }
+        break;
       }
 
       // HTTP 400 от batchexecute — страница сменила сессию, а у нас остались
@@ -842,7 +961,16 @@ function setState(newState) {
 chrome.runtime.onMessage.addListener((msg, _, reply) => {
   if (msg.type === 'STATUS') {
     ensureInit().then(async () => {
+      // Для попапа: открыта ли вкладка Flow и сколько фреймов Flow на связи
+      // (сюда входит и скрытый iframe во вкладке таверны)
+      let flowTabs = 0;
+      try { flowTabs = (await chrome.tabs.query({ url: FLOW_TAB_PATTERNS })).length; } catch {}
+      let proxyHost = '';
+      try { proxyHost = new URL(POLL_URL).host; } catch {}
       reply({
+        proxyHost,
+        flowTabs,
+        flowFrames: flowFrames.size,
         connected: state !== 'off',
         agentConnected: state !== 'off',
         flowKeyPresent: Object.keys(frameConfigs).length > 0,
@@ -915,7 +1043,9 @@ chrome.runtime.onMessage.addListener((msg, _, reply) => {
     return false;
   }
 
-  return true;
+  // Чужое сообщение (например, рассылка журнала для попапа) — ответа не будет,
+  // канал держать открытым незачем
+  return false;
 });
 
 function sleep(ms) {
